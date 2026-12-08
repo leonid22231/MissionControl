@@ -382,16 +382,20 @@ namespace ams::ble {
         }
 
         void SaveRememberedDevice(const bluetooth::Address &address) {
+            bool changed = true;
             {
                 std::scoped_lock lk(g_autoconnect_lock);
-                if (g_have_remembered && AddressEqual(g_remembered, address)) {
-                    return;
-                }
+                changed = !g_have_remembered || !AddressEqual(g_remembered, address);
                 g_remembered = address;
                 g_have_remembered = true;
             }
 
+            // Always keep the in-memory hint for background scans this session.
+            // Persist when auto_connect is on (rewrite when the RPA changes after a re-pair).
             if (!AutoConnectEnabled()) {
+                return;
+            }
+            if (!changed) {
                 return;
             }
 
@@ -422,11 +426,13 @@ namespace ams::ble {
         // bring it back. What works outside the Controllers screen is the sync button: the controller then
         // advertises to anyone, and a scan finds it at once since btm's inquiry only runs while the screen is
         // open. Scanning in bursts while no controller is connected keeps the radio mostly free.
-        constexpr TimeSpan BackgroundScanDuration = TimeSpan::FromMilliSeconds(2500);
-        constexpr TimeSpan BackgroundScanPause    = TimeSpan::FromMilliSeconds(2000);
+        // Series pads rotate resolvable private addresses between power-cycles, so bursts match by
+        // Xbox identity (not the previously saved MAC alone). Hold sync until it reconnects.
+        constexpr TimeSpan BackgroundScanDuration = TimeSpan::FromMilliSeconds(4500);
+        constexpr TimeSpan BackgroundScanPause    = TimeSpan::FromMilliSeconds(1500);
 
         bool BackgroundScanWanted() {
-            return AutoConnectEnabled() && g_have_remembered && events::IsRadioEnabled() && !events::IsPairingWindowOpen();
+            return AutoConnectEnabled() && events::IsRadioEnabled() && !events::IsPairingWindowOpen();
         }
 
         // Set when PrepareForSleep dropped the link: that end of link is no reason to cycle the radio on wake
@@ -540,14 +546,12 @@ namespace ams::ble {
             };
             SeenDevice seen[8] = {};
 
-            // Ends early if a link came up by itself or the console is going to sleep
+            // Ends early if a link came up by itself or the console is going to sleep.
+            // `only` is a hint (last bonded MAC). Series RPAs change after power-off, so identity
+            // matching still applies; an exact address match wins immediately when it appears.
             const bool found = events::WaitFor(events::InvalidType, duration, &e, [only, &seen](const EventRecord &r) {
                 if (r.type != BtdrvBleEventType_ScanResult) {
                     return events::HasAdoptedConnection() || !events::IsRadioEnabled();
-                }
-                if (only) {
-                    return (r.info.scan_result.status == BleScanStatus_NewDevice) &&
-                           AddressEqual(r.info.scan_result.address, *only);
                 }
 
                 AdvertisementSummary packet = {};
@@ -579,10 +583,13 @@ namespace ams::ble {
                 }
 
                 MergeAdvertisementSummary(&slot->summary, packet);
+
+                if (only && AddressEqual(slot->address, *only)) {
+                    return true;
+                }
                 if (!IsXboxController(slot->summary)) {
                     return false;
                 }
-                // Prefer the merged record's address for Connect()
                 return true;
             });
 
@@ -813,18 +820,21 @@ namespace ams::ble {
 
                 bool connected = Adopt(&address, &conn_id);
 
-                // Any gamepad in pairing mode while the Controllers screen is open; only the remembered one,
-                // in short bursts, the rest of the time
+                // Any Xbox in pairing/sync mode while Controllers is open; same identity match in
+                // auto_connect background bursts (RPA may differ from the last saved MAC).
                 bluetooth::Address remembered;
+                const bool have_remembered = GetRememberedDevice(&remembered);
                 const bool in_window = events::IsPairingWindowOpen() && events::IsRadioEnabled() && !PairingBackoffActive();
-                const bool background = !in_window && !PairingBackoffActive() && BackgroundScanWanted() && GetRememberedDevice(&remembered);
+                const bool background = !in_window && !PairingBackoffActive() && BackgroundScanWanted();
                 if (!connected && (in_window || background)) {
-                    Result rc = in_window ? Scan(&address, TimeSpan::FromSeconds(10)) : Scan(&address, BackgroundScanDuration, &remembered);
+                    Result rc = in_window
+                        ? Scan(&address, TimeSpan::FromSeconds(10))
+                        : Scan(&address, BackgroundScanDuration, have_remembered ? &remembered : nullptr);
                     if (Adopt(&address, &conn_id)) {
                         connected = true;
                     } else if (R_SUCCEEDED(rc)) {
                         if (background) {
-                            log::Write("remembered controller is in pairing mode, connecting");
+                            log::Write("auto-connect: Xbox advertising, connecting");
                         }
                         connected = R_SUCCEEDED(Connect(address, &conn_id, TimeSpan::FromSeconds(15)));
                         if (!connected) {
