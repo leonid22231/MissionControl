@@ -18,7 +18,7 @@ Use controllers from other consoles natively on your Nintendo Switch via Bluetoo
 
 ### What this fork adds
 
-* **Xbox Series X|S / Adaptive / BLE firmware 5.x** — `[ble]` enabled by default. Pair from *Controllers → Change Grip/Order* with the controller sync button held. Optional `radio_cycle` / `auto_connect` / `ble.log` (see below).
+* **Xbox Series X|S / Adaptive / BLE firmware 5.x** — `[ble]` enabled by default. Pair from *Controllers → Change Grip/Order* with the controller **sync** button held. After every disconnect or power-off you must put the pad into **search/sync mode again** (it does not auto-reconnect like a DualSense). Optional `radio_cycle` / `auto_connect` / `ble.log` (see below).
 * **DualSense / DualSense Edge live adaptive triggers** — per-game profiles under `sdmc:/config/MissionControl/games/<TID>/trigger_effect.ini`, with fallback to global `trigger_effect.ini`. Profiles re-apply when the foreground title changes (no Ultrahand “load list”).
 * **DualSense presence flag** for Ultrahand overlays: `sdmc:/config/MissionControl/dualsense_connected`.
 * BLE scan matching hardened for Series ads (name / Microsoft manufacturer data / gamepad appearance, merged across packets).
@@ -120,11 +120,21 @@ Xbox controllers on firmware 5.x or newer, including all Series X|S and Adaptive
 
 **ZL/ZR tip:** keep `analog_trigger_activation_threshold` around `50` (not `100`). At `100` the digital ZL/ZR bits never fire on Xbox pads.
 
-To pair, open *Controllers → Change Grip/Order* and hold the controller's sync button until its logo flashes rapidly, the same way as for a Pro Controller. The controller shows up after about 15 seconds. The console's Bluetooth stack imposes one limitation: the controller does not remember the console, so it has to be paired again, from the same screen, every time it is switched on. The console's stack only supports LE legacy pairing, and these controllers keep a bond only from LE Secure Connections pairing; no Secure Connections support was found in the console's Bluetooth module, so this cannot be changed from Mission Control. For the same reason the controller cannot be reconnected by its Xbox button alone: with no console to reconnect to it switches itself off again.
+**First pair:** open *Controllers → Change Grip/Order* and hold the controller's **sync** button (small button on the back / by the battery door) until the Xbox logo flashes rapidly — same idea as pairing a Pro Controller. The pad usually shows up within about 15 seconds.
 
-Pairing a controller again after it has been switched off needs `radio_cycle=true` in the `[ble]` section: the stack refuses to pair a controller it has seen before until it has been reset, so Mission Control has the console cycle its Bluetooth radio whenever a controller's link ends (the same cycle as the one at boot: classic controllers connected at that moment reconnect a couple of seconds later). Without it, pairing again needs a console restart.
+##### Reconnecting after disconnect / power-off (important)
 
-With `auto_connect=true`, Mission Control keeps scanning in short bursts whenever no BLE controller is connected. Hold the controller **sync** button (not only the Xbox logo) anywhere — HOME menu or in-game — until it reconnects (usually within about ten seconds). The Xbox button alone cannot bring it back: without a Secure Connections bond the pad has no console to wake to and powers off again. The first pairing of a controller still happens from *Change Grip/Order*. Keep `radio_cycle=true` if re-pairing after a full power-off of the pad fails without a console reboot.
+Unlike DualSense / classic Bluetooth pads, an Xbox Series (BLE) controller **does not reconnect by itself** when you press the Xbox logo. Every time the link drops (you powered the pad off, the console slept, the cable/radio cycled, etc.) you must put it into **search mode again**:
+
+1. Turn the controller on if needed.
+2. Hold **sync** until the logo blinks quickly (pairing/search advertisement).
+3. Wait for Mission Control to pick it up:
+   * with `auto_connect=true` — anywhere (HOME / in-game), usually within ~10 seconds of short background BLE scans;
+   * with `auto_connect=false` — open *Controllers → Change Grip/Order* again and wait there.
+
+Pressing only the Xbox button is **not** enough: the Switch stack only does LE legacy pairing, while these controllers keep a lasting bond only for LE Secure Connections. Without that bond the pad has no console to wake to and powers itself off again. Each successful reconnect is effectively a **new** BLE connect + Just Works pair. This is a console/firmware limitation, not something Mission Control can fully remove.
+
+Keep `radio_cycle=true` in `[ble]` so that after a link ends Mission Control can reset the BT radio; otherwise a later CreateBond may fail until you reboot the console (classic pads connected at that moment briefly reconnect a couple of seconds later). Without `radio_cycle`, a full console restart is often required before the next Series pair.
 
 A connected controller is disconnected when the console goes to sleep and switches itself off shortly after, so it does not wake the console. On the *Change Grip/Order* screen it behaves like any other controller: it is withdrawn when the screen opens and comes back on LB+RB (or on any button once the screen is closed).
 
