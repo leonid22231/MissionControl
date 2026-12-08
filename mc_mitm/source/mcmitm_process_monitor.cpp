@@ -48,13 +48,19 @@ namespace ams::mc {
         return g_current_program;
     }
 
-    void CheckForProcessSwitch() {
+    ncm::ProgramId QueryForegroundProgramId() {
         ncm::ProgramId id;
-        if (R_SUCCEEDED(GetCurrentApplicationProgramId(&id))) {
-            if (id != g_current_program) {
-                g_current_program = id;
-                g_process_switch_event.Signal();
-            }
+        if (R_SUCCEEDED(GetCurrentApplicationProgramId(std::addressof(id)))) {
+            return id;
+        }
+        return ncm::SystemAppletId::Qlaunch;
+    }
+
+    void CheckForProcessSwitch() {
+        ncm::ProgramId id = QueryForegroundProgramId();
+        if (id != g_current_program) {
+            g_current_program = id;
+            g_process_switch_event.Signal();
         }
     }
 

@@ -37,10 +37,11 @@ namespace ams::mitm {
                 .dualshock4_lightbar_brightness = 5,
                 .dualsense_lightbar_brightness = 5,
                 .dualsense_enable_player_leds = true,
-                .dualsense_vibration_intensity = 4
+                .dualsense_vibration_intensity = 4,
+                .dualsense_adaptive_trigger_travel = 0
             },
             .ble = {
-                .enable = false,
+                .enable = true,
                 .log = false,
                 .radio_cycle = false,
                 .auto_connect = false
@@ -116,6 +117,8 @@ namespace ams::mitm {
                     ParseBoolean(value, &config->misc.dualsense_enable_player_leds);
                 } else if (strcasecmp(name, "dualsense_vibration_intensity") == 0) {
                     ParseInt(value, &config->misc.dualsense_vibration_intensity, 1, 8);
+                } else if (strcasecmp(name, "dualsense_adaptive_trigger_travel") == 0) {
+                    ParseInt(value, &config->misc.dualsense_adaptive_trigger_travel, 0, 100);
                 }
             } else if (strcasecmp(section, "ble") == 0) {
                 if (strcasecmp(name, "enable") == 0) {

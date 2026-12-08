@@ -139,8 +139,11 @@ namespace ams::ble {
         struct AdvertisementSummary {
             char name[0x20];
             bool has_appearance;
+            bool has_microsoft;
             u16 appearance;
         };
+
+        constexpr u16 CompanyIdMicrosoft = 0x0006;
 
         void ParseAdvertisements(const BtdrvBleAdvertisement *ad_list, u8 count, AdvertisementSummary *out) {
             std::memset(out, 0, sizeof(*out));
@@ -164,15 +167,44 @@ namespace ams::ble {
                             out->appearance = ad.data[0] | (ad.data[1] << 8);
                         }
                         break;
+                    case BtdrvAdType_ManufacturerSpecificData:
+                        if (len >= 2) {
+                            const u16 company = static_cast<u16>(ad.data[0] | (ad.data[1] << 8));
+                            if (company == CompanyIdMicrosoft) {
+                                out->has_microsoft = true;
+                            }
+                        }
+                        break;
                     default:
                         break;
                 }
             }
         }
 
-        // The name only travels in the scan response, which isn't always reported
+        void MergeAdvertisementSummary(AdvertisementSummary *dst, const AdvertisementSummary &src) {
+            if (src.name[0] != '\0') {
+                std::memcpy(dst->name, src.name, sizeof(dst->name));
+            }
+            if (src.has_appearance) {
+                dst->has_appearance = true;
+                dst->appearance = src.appearance;
+            }
+            if (src.has_microsoft) {
+                dst->has_microsoft = true;
+            }
+        }
+
+        // Name "Xbox…" is definitive. Name often arrives only in the scan response after the first
+        // NewDevice packet (empty name + Appearance=Gamepad / Microsoft manufacturer data).
         bool IsXboxController(const AdvertisementSummary &summary) {
-            return (std::strncmp(summary.name, "Xbox", 4) == 0) || (summary.has_appearance && (summary.appearance == AppearanceGamepad));
+            if (strncasecmp(summary.name, "Xbox", 4) == 0) {
+                return true;
+            }
+            if (summary.has_microsoft && summary.has_appearance && (summary.appearance == AppearanceGamepad)) {
+                return true;
+            }
+            // First advertising packet before the scan response: gamepad appearance, no name yet.
+            return summary.name[0] == '\0' && summary.has_appearance && (summary.appearance == AppearanceGamepad);
         }
 
         /* LE HID event stream: notifications from services registered with RegisterGattHidDataPath, and the results
@@ -499,20 +531,59 @@ namespace ams::ble {
             }
 
             EventRecord e;
+            // Merge advertising + scan-response fields per address: the first NewDevice packet often has
+            // Appearance only; the name / Microsoft manufacturer data arrive on a later ScanResult.
+            struct SeenDevice {
+                bluetooth::Address address;
+                AdvertisementSummary summary;
+                bool used;
+            };
+            SeenDevice seen[8] = {};
+
             // Ends early if a link came up by itself or the console is going to sleep
-            const bool found = events::WaitFor(events::InvalidType, duration, &e, [only](const EventRecord &r) {
+            const bool found = events::WaitFor(events::InvalidType, duration, &e, [only, &seen](const EventRecord &r) {
                 if (r.type != BtdrvBleEventType_ScanResult) {
                     return events::HasAdoptedConnection() || !events::IsRadioEnabled();
                 }
-                if (r.info.scan_result.status != BleScanStatus_NewDevice) {
+                if (only) {
+                    return (r.info.scan_result.status == BleScanStatus_NewDevice) &&
+                           AddressEqual(r.info.scan_result.address, *only);
+                }
+
+                AdvertisementSummary packet = {};
+                ParseAdvertisements(r.info.scan_result.ad_list, r.info.scan_result.count, &packet);
+
+                SeenDevice *slot = nullptr;
+                for (auto &entry : seen) {
+                    if (entry.used && AddressEqual(entry.address, r.info.scan_result.address)) {
+                        slot = &entry;
+                        break;
+                    }
+                }
+                if (!slot) {
+                    // Prefer NewDevice to open a slot; still accept later packets for known slots only.
+                    if (r.info.scan_result.status != BleScanStatus_NewDevice) {
+                        return false;
+                    }
+                    for (auto &entry : seen) {
+                        if (!entry.used) {
+                            entry.used = true;
+                            entry.address = r.info.scan_result.address;
+                            slot = &entry;
+                            break;
+                        }
+                    }
+                    if (!slot) {
+                        return false;
+                    }
+                }
+
+                MergeAdvertisementSummary(&slot->summary, packet);
+                if (!IsXboxController(slot->summary)) {
                     return false;
                 }
-                if (only) {
-                    return AddressEqual(r.info.scan_result.address, *only);
-                }
-                AdvertisementSummary summary;
-                ParseAdvertisements(r.info.scan_result.ad_list, r.info.scan_result.count, &summary);
-                return IsXboxController(summary);
+                // Prefer the merged record's address for Connect()
+                return true;
             });
 
             static_cast<void>(btdrvStopBleScan());
@@ -629,7 +700,7 @@ namespace ams::ble {
                 log::Write("no output Report characteristic, rumble unavailable");
             }
 
-            auto controller = std::make_shared<controller::XboxOneBleController>(address, conn_id, hid.service.id, hid.service.is_primary, hid.output_report.id);
+            auto controller = std::make_shared<controller::XboxOneBleController>(address, conn_id, hid.service.id, hid.service.is_primary, hid.output_report.id, hid.has_output_report);
             {
                 std::scoped_lock lk(g_controller_lock);
                 g_controller = controller;

@@ -29,6 +29,8 @@ namespace ams::controller {
         m_output_report.size = sizeof(XboxOneOutputReport0x03) + 1;
         report->id = 0x03;
         report->output0x03.enable             = 0x3;
+        report->output0x03.magnitude_left     = 0;
+        report->output0x03.magnitude_right    = 0;
         report->output0x03.magnitude_strong   = static_cast<u8>(100 * std::max(motor_data->left_motor.low_band_amp, motor_data->right_motor.low_band_amp));
         report->output0x03.magnitude_weak     = static_cast<u8>(100 * std::max(motor_data->left_motor.high_band_amp, motor_data->right_motor.high_band_amp));
         report->output0x03.pulse_sustain_10ms = 1;

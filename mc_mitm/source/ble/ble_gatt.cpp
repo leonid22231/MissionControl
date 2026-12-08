@@ -182,10 +182,14 @@ namespace ams::ble::gatt {
 
             R_UNLESS(!events::IsDisconnected(), ResultNoConnection());
 
-            // Rumble goes to the writable Report
+            // Rumble goes to the writable Report. Prefer write-only (no Notify) over input+write chars.
             if (attr.property & (BtdrvGattCharacteristicProperty_Write | BtdrvGattCharacteristicProperty_WriteNoResponse)) {
-                out->output_report = attr;
-                out->has_output_report = true;
+                const bool candidate_is_output_only = (attr.property & BtdrvGattCharacteristicProperty_Notify) == 0;
+                const bool current_is_notify = out->has_output_report && (out->output_report.property & BtdrvGattCharacteristicProperty_Notify) != 0;
+                if (!out->has_output_report || (candidate_is_output_only && current_is_notify)) {
+                    out->output_report = attr;
+                    out->has_output_report = true;
+                }
             }
 
             if (!(attr.property & BtdrvGattCharacteristicProperty_Notify)) {

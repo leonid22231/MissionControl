@@ -74,6 +74,7 @@ namespace ams::controller {
 
     Result XboxOneBleController::WriteDataReport(const bluetooth::HidReport *report) {
         // Strip the report id: over GATT the characteristic itself identifies the report
+        R_UNLESS(m_has_output_report, sf::ResultNotSupported());
         R_UNLESS(report->size >= 1, svc::ResultInvalidSize());
         R_RETURN(btdrvWriteGattCharacteristic(m_conn_id, m_service_primary, &m_service_id, &m_output_report_id, &report->data[1], report->size - 1, BtdrvGattAuthReqType_NoMitm, false));
     }

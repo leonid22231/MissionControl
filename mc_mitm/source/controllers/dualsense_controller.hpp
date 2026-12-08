@@ -15,6 +15,7 @@
  */
 #pragma once
 #include "emulated_switch_controller.hpp"
+#include "dualsense_trigger_fx.hpp"
 
 namespace ams::controller {
 
@@ -166,20 +167,38 @@ namespace ams::controller {
             };
 
             DualsenseController(bluetooth::Address address, HardwareID id) : EmulatedSwitchController(address, id)
+            , m_feature_flags0(0x03)
+            , m_feature_flags1(0x54)
             , m_led_flags(0)
             , m_lightbar_colour({0, 0, 0})
             , m_lightbar_brightness(0)
+            , m_rumble_intensity(4)
+            , m_adaptive_trigger_travel(0)
+            , m_left_fx{}
+            , m_right_fx{}
+            , m_effect_preset{}
+            , m_applied_fp{}
+            , m_player_led_mask(0)
+            , m_light_override(false)
             , m_rumble_state({0, 0}) { }
 
-            Result Initialize();
-            Result SetVibration(const SwitchMotorData *motor_data);
-            Result CancelVibration();
-            Result SetPlayerLed(u8 led_mask);
+            ~DualsenseController() override;
+
+            Result Initialize() override;
+            Result SetVibration(const SwitchMotorData *motor_data) override;
+            Result CancelVibration() override;
+            Result SetPlayerLed(u8 led_mask) override;
             Result SetLightbarColour(RGBColour colour);
 
             void ProcessInputData(const bluetooth::HidReport *report) override;
 
+            void ApplyLiveEffectConfig(const dualsense_fx::EffectConfig &cfg, const char *fingerprint);
+
         private:
+            struct TriggerFx {
+                u8 data[11];
+            };
+
             void MapInputReport0x01(const DualsenseReportData *src);
             void MapInputReport0x31(const DualsenseReportData *src);
 
@@ -189,9 +208,22 @@ namespace ams::controller {
             Result GetCalibrationData(DualsenseImuCalibrationData *calibration);
             Result PushRumbleLedState();
 
+            void ApplyEffectConfig(const dualsense_fx::EffectConfig &cfg);
+            void WriteTriggerFx(u8 *dst, const TriggerFx &fx) const;
+
+            u8 m_feature_flags0;
+            u8 m_feature_flags1;
             u8 m_led_flags;
             RGBColour m_lightbar_colour;
             u8 m_lightbar_brightness;
+            u8 m_rumble_intensity;
+            u8 m_adaptive_trigger_travel;
+            TriggerFx m_left_fx;
+            TriggerFx m_right_fx;
+            char m_effect_preset[32];
+            char m_applied_fp[256];
+            u8 m_player_led_mask;
+            bool m_light_override;
             DualsenseRumbleData m_rumble_state;
 
             DualsenseVersionInfo m_version_info;

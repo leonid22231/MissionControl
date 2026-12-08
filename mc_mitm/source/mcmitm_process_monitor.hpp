@@ -20,6 +20,8 @@ namespace ams::mc {
 
     os::Event *GetProcessSwitchEvent();
     ncm::ProgramId GetCurrentProgramId();
+    /* Fresh query of foreground application (not cached). On failure returns Qlaunch. */
+    ncm::ProgramId QueryForegroundProgramId();
     void CheckForProcessSwitch();
 
 }

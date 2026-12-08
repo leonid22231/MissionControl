@@ -15,7 +15,9 @@
  */
 #include "dualsense_controller.hpp"
 #include "../mcmitm_config.hpp"
+#include "../mcmitm_process_monitor.hpp"
 #include <stratosphere.hpp>
+#include <cstring>
 
 namespace ams::controller {
 
@@ -67,21 +69,206 @@ namespace ams::controller {
 
         constexpr u32 CrcSeed = 0x8C36CCAE; // CRC32 of {0xa2, 0x31} bytes at beginning of output report
 
+        constexpr const char *DualsensePresentPath = "sdmc:/config/MissionControl/dualsense_connected";
+        constexpr size_t MaxTrackedDualsense = 8;
+        constexpr s32 WatcherThreadPriority = 20;
+        constexpr size_t WatcherThreadStackSize = 0x4000;
+
+        constinit os::SdkMutex g_fx_lock;
+        constinit DualsenseController *g_fx_controllers[MaxTrackedDualsense] = {};
+        constinit char g_fx_fp[256] = {};
+        constinit bool g_fx_fp_valid = false;
+        constinit bool g_fx_watcher_started = false;
+        alignas(os::ThreadStackAlignment) constinit u8 g_fx_watcher_stack[WatcherThreadStackSize];
+        constinit os::ThreadType g_fx_watcher_thread;
+
+        void UpdateDualsensePresenceFlag(bool present) {
+            if (present) {
+                fs::CreateFile(DualsensePresentPath, 1);
+                fs::FileHandle file;
+                if (R_SUCCEEDED(fs::OpenFile(std::addressof(file), DualsensePresentPath, fs::OpenMode_Write))) {
+                    const char mark = '1';
+                    fs::SetFileSize(file, 1);
+                    fs::WriteFile(file, 0, std::addressof(mark), 1, fs::WriteOption::Flush);
+                    fs::CloseFile(file);
+                }
+            } else {
+                fs::DeleteFile(DualsensePresentPath);
+            }
+        }
+
+        size_t CountTrackedDualsenseLocked() {
+            size_t count = 0;
+            for (size_t i = 0; i < MaxTrackedDualsense; ++i) {
+                if (g_fx_controllers[i] != nullptr) {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        void MakeDefaultOffConfig(dualsense_fx::EffectConfig *out) {
+            *out = {};
+            std::strncpy(out->mode, "both", sizeof(out->mode) - 1);
+            std::strncpy(out->both.preset, "off", sizeof(out->both.preset) - 1);
+            out->light.enabled = false;
+            std::strncpy(out->light.named, "player", sizeof(out->light.named) - 1);
+            out->valid = true;
+        }
+
+        /* Hold g_fx_lock for the whole apply so Unregister/destructor cannot free under us. */
+        void ApplyConfigToTrackedControllers(const dualsense_fx::EffectConfig &cfg, const char *fp) {
+            std::scoped_lock lk(g_fx_lock);
+            std::strncpy(g_fx_fp, fp, sizeof(g_fx_fp) - 1);
+            g_fx_fp[sizeof(g_fx_fp) - 1] = '\0';
+            g_fx_fp_valid = true;
+            for (size_t i = 0; i < MaxTrackedDualsense; ++i) {
+                if (g_fx_controllers[i] != nullptr) {
+                    g_fx_controllers[i]->ApplyLiveEffectConfig(cfg, fp);
+                }
+            }
+        }
+
+        void TriggerFxWatcherThreadFunc(void *) {
+            os::SleepThread(ams::TimeSpan::FromSeconds(2));
+
+            bool presence = false;
+            u64 last_program = 0;
+
+            for (;;) {
+                size_t tracked = 0;
+                {
+                    std::scoped_lock lk(g_fx_lock);
+                    tracked = CountTrackedDualsenseLocked();
+                }
+
+                const bool want_presence = (tracked > 0);
+                if (want_presence != presence) {
+                    UpdateDualsensePresenceFlag(want_presence);
+                    presence = want_presence;
+                }
+
+                const u64 now_program = mc::QueryForegroundProgramId().value;
+                if (now_program != last_program) {
+                    last_program = now_program;
+                    std::scoped_lock lk(g_fx_lock);
+                    g_fx_fp_valid = false;
+                    g_fx_fp[0] = '\0';
+                }
+
+                if (tracked > 0) {
+                    dualsense_fx::EffectConfig cfg = {};
+                    if (!dualsense_fx::LoadActiveEffectConfig(std::addressof(cfg))) {
+                        MakeDefaultOffConfig(std::addressof(cfg));
+                    }
+                    char fp[256] = {};
+                    bool changed = false;
+                    {
+                        std::scoped_lock lk(g_fx_lock);
+                        changed = dualsense_fx::ConfigChanged(cfg, nullptr, nullptr, g_fx_fp_valid ? g_fx_fp : "", fp, sizeof(fp));
+                    }
+                    if (changed) {
+                        ApplyConfigToTrackedControllers(cfg, fp);
+                    }
+                }
+
+                os::SleepThread(ams::TimeSpan::FromMilliSeconds(400));
+            }
+        }
+
+        void EnsureTriggerFxWatcher() {
+            bool need_start = false;
+            {
+                std::scoped_lock lk(g_fx_lock);
+                if (!g_fx_watcher_started) {
+                    g_fx_watcher_started = true;
+                    need_start = true;
+                }
+            }
+            if (!need_start) {
+                return;
+            }
+
+            if (R_SUCCEEDED(os::CreateThread(std::addressof(g_fx_watcher_thread),
+                TriggerFxWatcherThreadFunc,
+                nullptr,
+                g_fx_watcher_stack,
+                WatcherThreadStackSize,
+                WatcherThreadPriority
+            ))) {
+                os::SetThreadNamePointer(std::addressof(g_fx_watcher_thread), "mc::DsFxWatcher");
+                os::StartThread(std::addressof(g_fx_watcher_thread));
+            } else {
+                std::scoped_lock lk(g_fx_lock);
+                g_fx_watcher_started = false;
+            }
+        }
+
+        void RegisterDualsenseForLiveFx(DualsenseController *controller) {
+            {
+                std::scoped_lock lk(g_fx_lock);
+                for (size_t i = 0; i < MaxTrackedDualsense; ++i) {
+                    if (g_fx_controllers[i] == controller) {
+                        return;
+                    }
+                }
+                for (size_t i = 0; i < MaxTrackedDualsense; ++i) {
+                    if (g_fx_controllers[i] == nullptr) {
+                        g_fx_controllers[i] = controller;
+                        break;
+                    }
+                }
+            }
+            EnsureTriggerFxWatcher();
+        }
+
+        void UnregisterDualsenseForLiveFx(DualsenseController *controller) {
+            std::scoped_lock lk(g_fx_lock);
+            for (size_t i = 0; i < MaxTrackedDualsense; ++i) {
+                if (g_fx_controllers[i] == controller) {
+                    g_fx_controllers[i] = nullptr;
+                }
+            }
+        }
+
+    }
+
+    DualsenseController::~DualsenseController() {
+        UnregisterDualsenseForLiveFx(this);
     }
 
     Result DualsenseController::Initialize() {
+        /* Stock order: wake report, Emulated init, feature reads. Live profiles from watcher. */
         R_TRY(this->PushRumbleLedState());
         R_TRY(EmulatedSwitchController::Initialize());
 
-        // Request controller firmware version info
         R_TRY(this->GetVersionInfo(&m_version_info));
-
-        // Request motion calibration data from DualSense
         R_TRY(this->GetCalibrationData(&m_motion_calibration));
+
+        m_feature_flags0 = 0x03;
+        m_feature_flags1 = 0x54;
 
         auto config = mitm::GetGlobalConfig();
         m_lightbar_brightness = config->misc.dualsense_lightbar_brightness;
+        m_rumble_intensity    = static_cast<u8>(0x08 - config->misc.dualsense_vibration_intensity);
+        if (config->misc.dualsense_adaptive_trigger_travel > 0) {
+            m_feature_flags0 = 0x0F;
+            m_adaptive_trigger_travel = static_cast<u8>(UINT8_MAX * config->misc.dualsense_adaptive_trigger_travel / 100.0f);
+            m_trigger_threshold = (config->misc.analog_trigger_activation_threshold / 100.0f) * (config->misc.dualsense_adaptive_trigger_travel / 100.0f);
+            u8 fx[11] = {};
+            dualsense_fx::BuildFx("travel", nullptr, false, m_adaptive_trigger_travel, fx);
+            std::memcpy(m_left_fx.data, fx, sizeof(m_left_fx.data));
+            std::memcpy(m_right_fx.data, fx, sizeof(m_right_fx.data));
+            std::strncpy(m_effect_preset, "travel", sizeof(m_effect_preset) - 1);
+        } else {
+            u8 fx[11] = {};
+            dualsense_fx::BuildFx("off", nullptr, false, 0, fx);
+            std::memcpy(m_left_fx.data, fx, sizeof(m_left_fx.data));
+            std::memcpy(m_right_fx.data, fx, sizeof(m_right_fx.data));
+            std::strncpy(m_effect_preset, "off", sizeof(m_effect_preset) - 1);
+        }
 
+        RegisterDualsenseForLiveFx(this);
         R_SUCCEED();
     }
 
@@ -97,7 +284,64 @@ namespace ams::controller {
         return this->PushRumbleLedState();
     }
 
+    void DualsenseController::ApplyEffectConfig(const dualsense_fx::EffectConfig &cfg) {
+        std::scoped_lock lk(m_output_mutex);
+
+        u8 left[11] = {};
+        u8 right[11] = {};
+
+        const bool split = (strcasecmp(cfg.mode, "split") == 0);
+        if (split) {
+            dualsense_fx::BuildFx(cfg.left.preset, cfg.left.params, cfg.left.has_params, m_adaptive_trigger_travel, left);
+            dualsense_fx::BuildFx(cfg.right.preset, cfg.right.params, cfg.right.has_params, m_adaptive_trigger_travel, right);
+            std::strncpy(m_effect_preset, "split", sizeof(m_effect_preset) - 1);
+        } else {
+            dualsense_fx::BuildFx(cfg.both.preset, cfg.both.params, cfg.both.has_params, m_adaptive_trigger_travel, left);
+            std::memcpy(right, left, sizeof(right));
+            std::strncpy(m_effect_preset, cfg.both.preset, sizeof(m_effect_preset) - 1);
+        }
+
+        std::memcpy(m_left_fx.data, left, sizeof(m_left_fx.data));
+        std::memcpy(m_right_fx.data, right, sizeof(m_right_fx.data));
+        m_feature_flags0 = 0x0F;
+
+        u8 lr = 0, lg = 0, lb = 0;
+        if (dualsense_fx::ResolveLightRgb(cfg.light, std::addressof(lr), std::addressof(lg), std::addressof(lb))) {
+            m_light_override = true;
+            m_lightbar_colour = { lr, lg, lb };
+        } else {
+            m_light_override = false;
+            const SwitchPlayerNumber player_number = LedMaskToPlayerNumber(m_player_led_mask);
+            if (player_number != SwitchPlayerNumber_Unknown) {
+                RGBColour colour = PlayerLedBaseColours[player_number];
+                const u8 multiplier = LedBrightnessMultipliers[m_lightbar_brightness];
+                colour.r = static_cast<u8>(colour.r * multiplier);
+                colour.g = static_cast<u8>(colour.g * multiplier);
+                colour.b = static_cast<u8>(colour.b * multiplier);
+                m_lightbar_colour = colour;
+            } else {
+                m_lightbar_colour = { 0, 0, 0 };
+            }
+        }
+    }
+
+    void DualsenseController::ApplyLiveEffectConfig(const dualsense_fx::EffectConfig &cfg, const char *fingerprint) {
+        if (fingerprint != nullptr && fingerprint[0] != '\0' && std::strcmp(fingerprint, m_applied_fp) == 0) {
+            return;
+        }
+        this->ApplyEffectConfig(cfg);
+        if (R_SUCCEEDED(this->PushRumbleLedState())) {
+            if (fingerprint != nullptr) {
+                std::strncpy(m_applied_fp, fingerprint, sizeof(m_applied_fp) - 1);
+                m_applied_fp[sizeof(m_applied_fp) - 1] = '\0';
+            }
+        } else {
+            m_applied_fp[0] = '\0';
+        }
+    }
+
     Result DualsenseController::SetPlayerLed(u8 led_mask) {
+        m_player_led_mask = led_mask;
         SwitchPlayerNumber player_number = LedMaskToPlayerNumber(led_mask);
 
         u16 fw_version = *reinterpret_cast<u16 *>(&m_version_info.data[43]);
@@ -113,6 +357,10 @@ namespace ams::controller {
 
         // Disable LED fade-in
         m_led_flags |= 0x20;
+
+        if (m_light_override) {
+            R_RETURN(this->PushRumbleLedState());
+        }
 
         RGBColour colour  = { 0, 0, 0 };
         if (player_number != SwitchPlayerNumber_Unknown) {
@@ -261,19 +509,25 @@ namespace ams::controller {
         R_SUCCEED();
     }
 
-    Result DualsenseController::PushRumbleLedState() {
-        auto config = mitm::GetGlobalConfig();
+    void DualsenseController::WriteTriggerFx(u8 *dst, const TriggerFx &fx) const {
+        std::memcpy(dst, fx.data, sizeof(fx.data));
+    }
 
+    Result DualsenseController::PushRumbleLedState() {
         std::scoped_lock lk(m_output_mutex);
 
         DualsenseReportData report = {};
         report.id = 0x31;
         report.output0x31.data[0] = 0x02;
-        report.output0x31.data[1] = 0x03;
-        report.output0x31.data[2] = 0x54;
+        report.output0x31.data[1] = m_feature_flags0;
+        report.output0x31.data[2] = m_feature_flags1;
         report.output0x31.data[3] = m_rumble_state.amp_motor_right;
         report.output0x31.data[4] = m_rumble_state.amp_motor_left;
-        report.output0x31.data[37] = 0x08 - config->misc.dualsense_vibration_intensity;  // User setting is inverse of how the controller sets intensity
+
+        this->WriteTriggerFx(&report.output0x31.data[11], m_right_fx);
+        this->WriteTriggerFx(&report.output0x31.data[22], m_left_fx);
+
+        report.output0x31.data[37] = m_rumble_intensity;
         report.output0x31.data[39] = 0x02 | 0x01;
         report.output0x31.data[42] = 0x02;
         report.output0x31.data[43] = 0x02;

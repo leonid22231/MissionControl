@@ -10,9 +10,21 @@
 <a href="https://www.bitcoinqrcodemaker.com/api/?style=ethereum&prefix=on&address=0xFD28C8680416D5c706Ad8E404955e0a3A2aA7124"><img alt="Donate Ethereum" src="https://img.shields.io/static/v1?label=donate&message=0xFD28C8680416D5c706Ad8E404955e0a3A2aA7124&color=yellow&style=flat&logo=ethereum"></a>
 </p>
 
-# Mission Control
+# Mission Control (DualSense live + Xbox Series BLE)
 
-Use controllers from other consoles natively on your Nintendo Switch via Bluetooth. No dongles or other external hardware neccessary.
+**Fork by [leonid22231](https://github.com/leonid22231)** of [ndeadly/MissionControl](https://github.com/ndeadly/MissionControl), based on the experimental Bluetooth LE work from [Steklorez/MissionControl](https://github.com/Steklorez/MissionControl) (`ble-build5`).
+
+Use controllers from other consoles natively on your Nintendo Switch via Bluetooth. No dongles or other external hardware necessary.
+
+### What this fork adds
+
+* **Xbox Series X|S / Adaptive / BLE firmware 5.x** — `[ble]` enabled by default. Pair from *Controllers → Change Grip/Order* with the controller sync button held. Optional `radio_cycle` / `auto_connect` / `ble.log` (see below).
+* **DualSense / DualSense Edge live adaptive triggers** — per-game profiles under `sdmc:/config/MissionControl/games/<TID>/trigger_effect.ini`, with fallback to global `trigger_effect.ini`. Profiles re-apply when the foreground title changes (no Ultrahand “load list”).
+* **DualSense presence flag** for Ultrahand overlays: `sdmc:/config/MissionControl/dualsense_connected`.
+* BLE scan matching hardened for Series ads (name / Microsoft manufacturer data / gamepad appearance, merged across packets).
+* Safer DualSense live-FX apply path and Xbox BLE rumble / GATT write guards.
+
+Upstream Mission Control features (classic Bluetooth controllers, remapping, rumble/motion, etc.) remain as in the base project.
 
 ### Features
 
@@ -26,6 +38,7 @@ Use controllers from other consoles natively on your Nintendo Switch via Bluetoo
 * Enables use of [JoyConDroid](https://github.com/TeamJCD/JoyConDroid) without root access.
 * Spoofing of host Bluetooth adapter name and address.
 * `mc.mitm` module adds extension IPC commands that can be used to interact with the `bluetooth` process without interfering with the state of the system.
+* **This fork:** Xbox Series BLE + DualSense live adaptive-trigger profiles (see above).
 
 ### Supported Controllers
 
@@ -101,9 +114,11 @@ Mission Control is primarily a sysmodule (background process) that gets loaded b
 
 Controllers must first be paired with the console (see below) before they can be used. Once paired, controllers will seek out and reconnect to the console automatically when woken up. There is no need to re-pair them every time. Note that unofficial controllers cannot be used to wake the console.
 
-#### Bluetooth LE controllers (experimental)
+#### Bluetooth LE controllers (Xbox Series / firmware 5.x)
 
-Xbox controllers on firmware 5.x or newer, including all Series X|S and Adaptive controllers, use Bluetooth Low Energy instead of classic Bluetooth. Support for these is disabled by default. To enable it, set `enable=true` in the `[ble]` section of `/config/MissionControl/missioncontrol.ini` and reboot. Mission Control then brings the console's BLE radio up about 20 seconds after boot (this briefly cycles Bluetooth, so any classic controller connected at that moment reconnects a couple of seconds later) and looks for a controller.
+Xbox controllers on firmware 5.x or newer, including all Series X|S and Adaptive controllers, use Bluetooth Low Energy instead of classic Bluetooth. **In this fork `[ble] enable=true` is the default.** Confirm `/config/MissionControl/missioncontrol.ini` and reboot after install. Mission Control then brings the console's BLE radio up about 20 seconds after boot (this briefly cycles Bluetooth, so any classic controller connected at that moment reconnects a couple of seconds later) and looks for a controller.
+
+**ZL/ZR tip:** keep `analog_trigger_activation_threshold` around `50` (not `100`). At `100` the digital ZL/ZR bits never fire on Xbox pads.
 
 To pair, open *Controllers → Change Grip/Order* and hold the controller's sync button until its logo flashes rapidly, the same way as for a Pro Controller. The controller shows up after about 15 seconds. The console's Bluetooth stack imposes one limitation: the controller does not remember the console, so it has to be paired again, from the same screen, every time it is switched on. The console's stack only supports LE legacy pairing, and these controllers keep a bond only from LE Secure Connections pairing; no Secure Connections support was found in the console's Bluetooth module, so this cannot be changed from Mission Control. For the same reason the controller cannot be reconnected by its Xbox button alone: with no console to reconnect to it switches itself off again.
 
@@ -114,6 +129,15 @@ With `auto_connect=true`, Mission Control remembers the last controller and keep
 A connected controller is disconnected when the console goes to sleep and switches itself off shortly after, so it does not wake the console. On the *Change Grip/Order* screen it behaves like any other controller: it is withdrawn when the screen opens and comes back on LB+RB (or on any button once the screen is closed).
 
 The `[ble]` section also offers a `log` option that writes what the BLE host is doing to `/config/MissionControl/ble.log`, which is useful when reporting problems.
+
+#### DualSense live adaptive triggers (this fork)
+
+Place effect profiles as INI files:
+
+* Per-game: `sdmc:/config/MissionControl/games/<16-digit TID>/trigger_effect.ini`
+* Global fallback: `sdmc:/config/MissionControl/trigger_effect.ini`
+
+While a DualSense is connected, Mission Control watches the foreground title and re-applies the matching profile automatically. A presence marker is written to `sdmc:/config/MissionControl/dualsense_connected` for Ultrahand overlays. Static travel / vibration / lightbar defaults remain under `[misc]` (`dualsense_adaptive_trigger_travel`, `dualsense_vibration_intensity`, `dualsense_lightbar_brightness`, `dualsense_enable_player_leds`).
 
 Once connected, your controller's buttons are mapped as closely as possible to the physical layout of a Switch Pro Controller. This means that A/B and X/Y buttons will be swapped for controllers that use an Xbox style button layout rather than using what is printed on the button. The button combos `MINUS + DPAD_UP` and `MINUS + DPAD_DOWN` are provided for all controllers to function as an alternative for `CAPTURE` and `HOME` buttons in cases where there are not enough face buttons available. Button mappings can be changed from the official system menu at `System Settings->Controllers and Sensors->Change Button Mapping`.
 
